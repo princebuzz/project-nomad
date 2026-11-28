@@ -67,6 +67,7 @@ jobs:
           $output = & $bash -c $command nomad-installer $encoded
           if ($LASTEXITCODE -ne 7 -or $output -ne 'hello') { throw "Payload execution failed: $output, exit=$LASTEXITCODE" }
           Write-Host 'PASS: Windows PowerShell launches Bash with intact variables and exit code.'
+          exit 0 # Expected non-zero child exit must not fail the CI step
       - name: Parse with PowerShell 7
         shell: pwsh
         run: |
