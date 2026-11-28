@@ -1,0 +1,48 @@
+name: Validate Windows NOMAD installer
+on:
+  pull_request:
+    paths:
+      - 'install/Install-NOMAD.ps1'
+      - '.github/workflows/validate-windows-installer.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  powershell-validation:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse with Windows PowerShell 5.1 and test decision logic
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $PWD 'install/Install-NOMAD.ps1'
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { $errors | Format-List | Out-Host; throw 'PowerShell syntax failed' }
+          $func = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-InstallOutcome'}, $true)
+          if (-not $func) { throw 'Missing decision function' }
+          . ([scriptblock]::Create($func.Extent.Text))
+          $cases = @(
+            @{ Code = 0; Registered = $true; Pending = $false; Expected = 'Ready' },
+            @{ Code = 0; Registered = $false; Pending = $false; Expected = 'NotRegistered' },
+            @{ Code = 0; Registered = $false; Pending = $true; Expected = 'Restart' },
+            @{ Code = 3010; Registered = $false; Pending = $false; Expected = 'Restart' },
+            @{ Code = 1; Registered = $false; Pending = $false; Expected = 'Failed' }
+          )
+          foreach ($case in $cases) {
+            $actual = Get-InstallOutcome -ExitCode $case.Code -Registered $case.Registered -RestartPending $case.Pending
+            if ($actual -ne $case.Expected) { throw "Expected $($case.Expected), got $actual" }
+            Write-Host "PASS: $($case.Expected) (exit=$($case.Code), registered=$($case.Registered), pending=$($case.Pending))"
+          }
+          Write-Host 'PowerShell parser and all 5 decision tests passed. No OS features or disks were modified.'
+      - name: Parse with PowerShell 7
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'install/Install-NOMAD.ps1'), [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { $errors | Format-List | Out-Host; throw 'PowerShell 7 syntax failed' }
+          Write-Host 'PowerShell 7 parser passed.'
