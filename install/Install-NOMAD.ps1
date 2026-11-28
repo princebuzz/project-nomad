@@ -16,12 +16,21 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw 'Open PowerShell as Administrator and run this script again.'
 }
 
+function Get-WslPayloadLauncher {
+    # No embedded double quotes, so Windows PowerShell 5.1 preserves the command argument.
+    # mktemp paths and base64 are whitespace-free. The positional payload is never evaluated.
+    return 'f=$(mktemp) || exit 1; printf %s $1 | base64 -d > $f || { rm -f $f; exit 1; }; bash $f; result=$?; rm -f $f; exit $result'
+}
+
 function Invoke-WSLScript {
     param([Parameter(Mandatory=$true)][string]$Script)
     $bytes = [Text.Encoding]::UTF8.GetBytes(($Script -replace "`r`n", "`n"))
     $encoded = [Convert]::ToBase64String($bytes)
-    $command = 'f=$(mktemp) || exit 1; printf %s ' + $encoded + ' | base64 -d > $f || exit 1; bash $f; result=$?; rm -f $f; exit $result'
-    & wsl.exe -d $Distro -u root -- bash -c $command
+    # --exec bypasses WSL's default shell, which otherwise expands $f and $? too early.
+    # Pass the encoded payload as a separate argument; never pipe stdin because
+    # the upstream NOMAD installer needs interactive access for its licence prompt.
+    $command = Get-WslPayloadLauncher
+    & wsl.exe -d $Distro -u root --exec bash -c $command nomad-installer $encoded
     if ($LASTEXITCODE -ne 0) {
         throw "Ubuntu setup failed (exit $LASTEXITCODE). See the messages above and rerun after resolving the issue."
     }
@@ -56,7 +65,7 @@ function Test-FeatureRestartPending {
     return $false
 }
 
-Write-Host '=== Project NOMAD: Windows / M.2 SSD installer v1.4 ===' -ForegroundColor Cyan
+Write-Host '=== Project NOMAD: Windows / M.2 SSD installer v1.5 ===' -ForegroundColor Cyan
 
 # Use a dedicated distro so other Ubuntu installations remain untouched.
 $registered = Get-NomadDistro
