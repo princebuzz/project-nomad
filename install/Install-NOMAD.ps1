@@ -1,0 +1,231 @@
+# Install-NOMAD.ps1 - Windows 11 / Ubuntu 24.04 WSL2 on a selected SSD
+# Run in an elevated PowerShell; rerun after a reboot if requested.
+# No Windows drives are formatted; no firewall ports are opened.
+# Existing WSL distributions and NOMAD data are not removed.
+# Uses the official upstream installer and requires internet access.
+[CmdletBinding()]
+param(
+    [ValidatePattern('^[A-Za-z]:?$')]
+    [string]$DriveLetter
+)
+$ErrorActionPreference = 'Stop'
+$Distro = 'NOMAD'
+$Ubuntu = 'Ubuntu-24.04'
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    throw 'Open PowerShell as Administrator and run this script again.'
+}
+
+function Invoke-WSLScript {
+    param([Parameter(Mandatory=$true)][string]$Script)
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($Script -replace "`r`n", "`n"))
+    $encoded = [Convert]::ToBase64String($bytes)
+    $command = 'f=$(mktemp) || exit 1; printf %s ' + $encoded + ' | base64 -d > $f || exit 1; bash $f; result=$?; rm -f $f; exit $result'
+    & wsl.exe -d $Distro -u root -- bash -c $command
+    if ($LASTEXITCODE -ne 0) {
+        throw "Ubuntu setup failed (exit $LASTEXITCODE). See the messages above and rerun after resolving the issue."
+    }
+}
+
+Write-Host '=== Project NOMAD: Windows / M.2 SSD installer ===' -ForegroundColor Cyan
+
+# Use a dedicated distro so other Ubuntu installations remain untouched.
+$registered = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
+    ForEach-Object { Get-ItemProperty $_.PSPath } |
+    Where-Object { $_.DistributionName -eq $Distro } |
+    Select-Object -First 1
+
+if ($registered) {
+    $InstallPath = $registered.BasePath -replace '^\\\\\?\\', ''
+    Write-Host "Existing NOMAD WSL storage: $InstallPath"
+    if ($DriveLetter -and $InstallPath.Substring(0,1) -ne $DriveLetter.Substring(0,1)) {
+        throw 'NOMAD already exists on a different drive. This script will not move or delete an existing installation.'
+    }
+} else {
+    $olderDistro = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-ItemProperty $_.PSPath } |
+        Where-Object { $_.DistributionName -eq $Ubuntu } |
+        Select-Object -First 1
+    if ($olderDistro) {
+        Write-Host 'Existing Ubuntu-24.04 detected. This installer creates a separate NOMAD distro; it does not migrate prior installations.' -ForegroundColor Yellow
+        if ((Read-Host 'Continue with a separate installation? [Y/N]') -notmatch '^[Yy]$') { return }
+    }
+    $volumes = @(Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' -and $_.FileSystem -eq 'NTFS' } |
+        ForEach-Object {
+            $v = $_
+            $disk = Get-Partition -DriveLetter $v.DriveLetter -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue
+            [PSCustomObject]@{
+                Drive = "$($v.DriveLetter):"
+                Label = $v.FileSystemLabel
+                Disk = ($disk.FriendlyName -join ', ')
+                Bus = ($disk.BusType -join ', ')
+                FreeGB = [math]::Round($v.SizeRemaining / 1GB)
+                TotalGB = [math]::Round($v.Size / 1GB)
+            }
+        })
+    $volumes | Format-Table -AutoSize | Out-Host
+    if (-not $DriveLetter) {
+        Write-Host 'Recommended: choose the Solidigm 2 TB NVMe SSD if it has sufficient free space.'
+        $DriveLetter = Read-Host 'Enter the drive letter for NOMAD (e.g. D)'
+    }
+    if ($DriveLetter -notmatch '^[A-Za-z]:?$') { throw 'Enter a valid drive letter.' }
+    $letter = $DriveLetter.Substring(0,1).ToUpperInvariant()
+    $target = $volumes | Where-Object { $_.Drive -eq "${letter}:" } | Select-Object -First 1
+    if (-not $target) { throw 'Select an existing fixed NTFS Windows volume. No disk will be formatted.' }
+    if ($target.FreeGB -lt 100) { throw 'Select a drive with at least 100 GB free.' }
+    $InstallPath = "${letter}:\NOMAD\Ubuntu"
+    Write-Host "Install destination: $InstallPath ($($target.Disk), $($target.FreeGB) GB free)" -ForegroundColor Cyan
+    if ((Read-Host 'Proceed with this destination? [Y/N]') -notmatch '^[Yy]$') { return }
+
+    # Install WSL itself before creating the distro on the selected drive.
+    & wsl.exe --version | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        & wsl.exe --install --no-distribution
+        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+            throw 'WSL installation failed. See the Windows output above.'
+        }
+        Write-Host "Restart Windows if prompted, then rerun this script with -DriveLetter $letter." -ForegroundColor Yellow
+        return
+    }
+    $help = ((& wsl.exe --help) -join "`n") -replace "`0", ''
+    if ($help -notmatch '--location' -or $help -notmatch '--name') {
+        Write-Host 'Updating WSL to support custom storage locations...'
+        & wsl.exe --update
+        if ($LASTEXITCODE -ne 0) { throw 'Could not update WSL.' }
+        Write-Host "Rerun this script with -DriveLetter $letter after the update." -ForegroundColor Yellow
+        return
+    }
+    if (Test-Path $InstallPath) {
+        if (Get-ChildItem -LiteralPath $InstallPath -Force | Select-Object -First 1) {
+            throw "Destination $InstallPath is not empty. Nothing has been overwritten."
+        }
+    } else {
+        New-Item -ItemType Directory -Path $InstallPath -Force | Out-Null
+    }
+
+    Write-Host 'Installing a dedicated Ubuntu distro on the selected SSD...'
+    & wsl.exe --install -d $Ubuntu --name $Distro --location $InstallPath --no-launch
+    if ($LASTEXITCODE -eq 3010) {
+        Write-Host "Restart Windows and rerun this script with -DriveLetter $letter." -ForegroundColor Yellow
+        return
+    }
+    if ($LASTEXITCODE -ne 0) { throw 'Ubuntu installation failed. See the WSL output above.' }
+    # The first launch may ask for a Linux username and password.
+    Write-Host 'If Ubuntu requests initial setup, create a Linux username/password and type exit.'
+    & wsl.exe -d $Distro
+    if ($LASTEXITCODE -ne 0) { throw 'Initial Ubuntu setup failed. Rerun after completing setup.' }
+}
+
+$entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
+    ForEach-Object { Get-ItemProperty $_.PSPath } |
+    Where-Object { $_.DistributionName -eq $Distro } |
+    Select-Object -First 1
+if (-not $entry) { throw 'NOMAD WSL registration was not found. Rerun after restarting Windows.' }
+$actual = $entry.BasePath -replace '^\\\\\?\\', ''
+if ($actual.TrimEnd('\') -ne $InstallPath.TrimEnd('\')) {
+    throw "WSL registered the distro at $actual rather than $InstallPath. Setup stopped before installing Docker."
+}
+Write-Host 'Checking WSL2...'
+& wsl.exe --set-version $Distro 2
+if ($LASTEXITCODE -ne 0) { throw 'Could not configure Ubuntu for WSL2.' }
+
+Write-Host 'Configuring systemd and shared mounts...'
+Invoke-WSLScript @'
+set -euo pipefail
+python3 - <<'PY'
+from pathlib import Path
+import configparser, shutil, sys
+p = Path('/etc/wsl.conf')
+c = configparser.ConfigParser(interpolation=None)
+if p.exists():
+    c.read(p)
+if not c.has_section('boot'):
+    c.add_section('boot')
+existing = c.get('boot', 'command', fallback='').strip().strip('"')
+required = 'mount --make-rshared /'
+if existing and required not in existing:
+    sys.exit('Existing custom [boot] command detected. Preserve it and add mount --make-rshared / manually, then rerun.')
+if c.get('boot','systemd',fallback='').lower() == 'true' and required in existing:
+    print('WSL boot configuration already correct.')
+else:
+    if p.exists():
+        backup = p.with_name('wsl.conf.nomad-backup')
+        if not backup.exists():
+            shutil.copy2(p, backup)
+    c.set('boot','systemd','true')
+    c.set('boot','command','"' + (existing or required) + '"')
+    with p.open('w') as f:
+        c.write(f)
+    print('WSL boot configuration saved.')
+PY
+'@
+
+# Restart only the selected distro; do not interrupt other WSL instances.
+& wsl.exe --terminate $Distro
+if ($LASTEXITCODE -ne 0) { throw 'Could not restart Ubuntu.' }
+
+Write-Host 'Installing Docker and NOMAD...'
+Invoke-WSLScript @'
+set -euo pipefail
+
+if ! systemctl show-environment >/dev/null 2>&1; then
+    echo "systemd is unavailable. Update WSL (wsl --update in PowerShell), then rerun." >&2
+    exit 1
+fi
+if command -v snap >/dev/null && snap list docker >/dev/null 2>&1; then
+    echo "Snap Docker detected. Remove or migrate it first; NOMAD needs native Docker Engine." >&2
+    exit 1
+fi
+if command -v docker >/dev/null && ! systemctl cat docker.service >/dev/null 2>&1; then
+    echo "A non-native Docker installation was detected. Disable Docker Desktop WSL integration for NOMAD, then rerun." >&2
+    exit 1
+fi
+apt-get update
+apt-get install -y curl ca-certificates
+
+if ! command -v docker >/dev/null; then
+    tmp=$(mktemp)
+    curl -fsSL https://get.docker.com -o "$tmp"
+    sh "$tmp"
+    rm -f "$tmp"
+fi
+systemctl enable --now docker
+docker compose version
+docker info >/dev/null
+docker_root=$(docker info --format '{{.DockerRootDir}}')
+if [[ "$(findmnt -n -o FSTYPE -T "$docker_root")" != ext4 ]]; then
+    echo "Docker data is not on the Ubuntu ext4 disk; refusing to install on an unintended drive." >&2
+    exit 1
+fi
+
+if [[ -f /opt/project-nomad/compose.yml ]]; then
+    echo "NOMAD installation detected. Starting existing containers without reinstalling..."
+    if [[ -f /opt/project-nomad/start_nomad.sh ]]; then
+        bash /opt/project-nomad/start_nomad.sh
+    else
+        docker compose -p project-nomad -f /opt/project-nomad/compose.yml up -d
+    fi
+else
+    tmpdir=$(mktemp -d)
+    cd "$tmpdir"
+    curl -fsSL https://raw.githubusercontent.com/Crosstalk-Solutions/project-nomad/refs/heads/main/install/install_nomad.sh -o install_nomad.sh
+    echo "Running the official installer. Review and accept its licence prompt."
+    bash install_nomad.sh
+fi
+
+docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+if command -v nvidia-smi >/dev/null; then
+    echo "Detected NVIDIA GPU:"
+    nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
+elif [[ -x /usr/lib/wsl/lib/nvidia-smi ]]; then
+    /usr/lib/wsl/lib/nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
+else
+    echo "NVIDIA GPU is not visible in WSL. Update the NVIDIA Windows driver if needed."
+fi
+'@
+
+Write-Host 'Opening NOMAD in your Windows browser. Complete its setup wizard.' -ForegroundColor Green
+Start-Process 'http://localhost:8080'
+Write-Host 'Install the AI Assistant and select a model from the Command Center.'
+Write-Host "NOMAD virtual disk and application data are stored under: $InstallPath"
+Write-Host 'After a Windows restart, run wsl -d NOMAD or rerun this script to start NOMAD.'
