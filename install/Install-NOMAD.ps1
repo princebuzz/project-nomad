@@ -77,24 +77,60 @@ if ($registered) {
     Write-Host "Install destination: $InstallPath ($($target.Disk), $($target.FreeGB) GB free)" -ForegroundColor Cyan
     if ((Read-Host 'Proceed with this destination? [Y/N]') -notmatch '^[Yy]$') { return }
 
-    # Install WSL itself before creating the distro on the selected drive.
-    & wsl.exe --version | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        & wsl.exe --install --no-distribution
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
-            throw 'WSL installation failed. See the Windows output above.'
+    # Install prerequisites explicitly rather than relying on the WSL launcher.
+    Write-Host '[1/4] Checking Windows virtualisation features...' -ForegroundColor Cyan
+    $needsRestart = $false
+    foreach ($feature in @('Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform')) {
+        $state = (Get-WindowsOptionalFeature -Online -FeatureName $feature).State
+        if ($state -eq 'EnablePending') {
+            $needsRestart = $true
+        } elseif ($state -ne 'Enabled') {
+            Write-Host "Enabling $feature (this can take several minutes)..."
+            & dism.exe /Online /Enable-Feature "/FeatureName:$feature" /All /NoRestart
+            if ($LASTEXITCODE -notin @(0,3010)) {
+                throw "Could not enable $feature (DISM exit $LASTEXITCODE)."
+            }
+            $needsRestart = $true
         }
-        Write-Host "Restart Windows if prompted, then rerun this script with -DriveLetter $letter." -ForegroundColor Yellow
+    }
+    if ($needsRestart) {
+        Write-Host "Windows features enabled. RESTART WINDOWS, then rerun this same script with -DriveLetter $letter." -ForegroundColor Yellow
         return
     }
-    $help = ((& wsl.exe --help) -join "`n") -replace "`0", ''
+
+    Write-Host '[2/4] Checking the WSL application...' -ForegroundColor Cyan
+    # Detect the Store or MSI installation without invoking the uninstalled WSL stub.
+    $wslPackage = Get-AppxPackage -Name MicrosoftCorporationII.WindowsSubsystemForLinux -ErrorAction SilentlyContinue
+    $wslMsi = Test-Path (Join-Path $env:ProgramFiles 'WSL\wsl.exe')
+    if (-not $wslPackage -and -not $wslMsi) {
+        Write-Host 'Installing Microsoft WSL engine, without a default Ubuntu distribution...'
+        & wsl.exe --install --no-distribution --web-download
+        $installCode = $LASTEXITCODE
+        if ($installCode -notin @(0,3010)) {
+            Write-Host 'Trying the standard Microsoft installation route...'
+            & wsl.exe --install --no-distribution
+            $installCode = $LASTEXITCODE
+        }
+        if ($installCode -notin @(0,3010)) {
+            throw "WSL installation failed (exit $installCode). Check the messages above."
+        }
+        if ($installCode -eq 3010) {
+            Write-Host "Restart Windows and rerun this script with -DriveLetter $letter." -ForegroundColor Yellow
+            return
+        }
+    }
+    $help = ((& wsl.exe --help 2>&1) | Out-String) -replace "`0", ''
     if ($help -notmatch '--location' -or $help -notmatch '--name') {
-        Write-Host 'Updating WSL to support custom storage locations...'
-        & wsl.exe --update
-        if ($LASTEXITCODE -ne 0) { throw 'Could not update WSL.' }
-        Write-Host "Rerun this script with -DriveLetter $letter after the update." -ForegroundColor Yellow
-        return
+        Write-Host 'Updating WSL to support the selected SSD...'
+        & wsl.exe --update --web-download
+        if ($LASTEXITCODE -ne 0) { throw 'WSL update failed. Check the Windows output above.' }
+        $help = ((& wsl.exe --help 2>&1) | Out-String) -replace "`0", ''
+        if ($help -notmatch '--location' -or $help -notmatch '--name') {
+            Write-Host "Restart Windows, then rerun this script with -DriveLetter $letter." -ForegroundColor Yellow
+            return
+        }
     }
+    Write-Host '[3/4] Preparing the selected SSD...' -ForegroundColor Cyan
     if (Test-Path $InstallPath) {
         if (Get-ChildItem -LiteralPath $InstallPath -Force | Select-Object -First 1) {
             throw "Destination $InstallPath is not empty. Nothing has been overwritten."
@@ -111,8 +147,8 @@ if ($registered) {
     }
     if ($LASTEXITCODE -ne 0) { throw 'Ubuntu installation failed. See the WSL output above.' }
     # The first launch may ask for a Linux username and password.
-    Write-Host 'If Ubuntu requests initial setup, create a Linux username/password and type exit.'
-    & wsl.exe -d $Distro
+    Write-Host 'If Ubuntu requests initial setup, create a Linux username/password.'
+    & wsl.exe -d $Distro -- true
     if ($LASTEXITCODE -ne 0) { throw 'Initial Ubuntu setup failed. Rerun after completing setup.' }
 }
 
@@ -164,7 +200,7 @@ PY
 & wsl.exe --terminate $Distro
 if ($LASTEXITCODE -ne 0) { throw 'Could not restart Ubuntu.' }
 
-Write-Host 'Installing Docker and NOMAD...'
+Write-Host '[4/4] Installing Docker and NOMAD...' -ForegroundColor Cyan
 Invoke-WSLScript @'
 set -euo pipefail
 
