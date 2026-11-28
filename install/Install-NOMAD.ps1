@@ -27,13 +27,31 @@ function Invoke-WSLScript {
     }
 }
 
-Write-Host '=== Project NOMAD: Windows / M.2 SSD installer ===' -ForegroundColor Cyan
+
+function Get-NomadDistro {
+    Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
+        ForEach-Object { Get-ItemProperty $_.PSPath } |
+        Where-Object { $_.DistributionName -eq $Distro } |
+        Select-Object -First 1
+}
+function Get-InstallOutcome {
+    param([int]$ExitCode, [bool]$Registered, [bool]$RestartPending)
+    if ($ExitCode -eq 3010 -or $RestartPending) { return 'Restart' }
+    if ($ExitCode -ne 0) { return 'Failed' }
+    if (-not $Registered) { return 'NotRegistered' }
+    return 'Ready'
+}
+function Test-FeatureRestartPending {
+    foreach ($feature in @('Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform')) {
+        if ((Get-WindowsOptionalFeature -Online -FeatureName $feature).State -ne 'Enabled') { return $true }
+    }
+    return $false
+}
+
+Write-Host '=== Project NOMAD: Windows / M.2 SSD installer v1.3 ===' -ForegroundColor Cyan
 
 # Use a dedicated distro so other Ubuntu installations remain untouched.
-$registered = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
-    ForEach-Object { Get-ItemProperty $_.PSPath } |
-    Where-Object { $_.DistributionName -eq $Distro } |
-    Select-Object -First 1
+$registered = Get-NomadDistro
 
 if ($registered) {
     $InstallPath = $registered.BasePath -replace '^\\\\\?\\', ''
@@ -141,25 +159,34 @@ if ($registered) {
 
     Write-Host 'Installing a dedicated Ubuntu distro on the selected SSD...'
     & wsl.exe --install -d $Ubuntu --name $Distro --location $InstallPath --no-launch
-    if ($LASTEXITCODE -eq 3010) {
-        Write-Host "Restart Windows and rerun this script with -DriveLetter $letter." -ForegroundColor Yellow
-        return
+    $distroInstallCode = $LASTEXITCODE
+    $outcome = Get-InstallOutcome -ExitCode $distroInstallCode -Registered ([bool](Get-NomadDistro)) -RestartPending (Test-FeatureRestartPending)
+    switch ($outcome) {
+        'Restart' {
+            Write-Host "Windows needs a restart. No Ubuntu launch was attempted. Restart and rerun with -DriveLetter $letter." -ForegroundColor Yellow
+            return
+        }
+        'Failed' { throw "Ubuntu installation failed (exit $distroInstallCode). See the WSL output above." }
+        'NotRegistered' {
+            Write-Host "WSL returned success but NOMAD is not registered yet. Restart Windows and rerun this script. If this repeats, run wsl --status and wsl --list --verbose." -ForegroundColor Yellow
+            return
+        }
     }
-    if ($LASTEXITCODE -ne 0) { throw 'Ubuntu installation failed. See the WSL output above.' }
     # The first launch may ask for a Linux username and password.
     Write-Host 'If Ubuntu requests initial setup, create a Linux username/password.'
     & wsl.exe -d $Distro -- true
     if ($LASTEXITCODE -ne 0) { throw 'Initial Ubuntu setup failed. Rerun after completing setup.' }
 }
 
-$entry = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
-    ForEach-Object { Get-ItemProperty $_.PSPath } |
-    Where-Object { $_.DistributionName -eq $Distro } |
-    Select-Object -First 1
+$entry = Get-NomadDistro
 if (-not $entry) { throw 'NOMAD WSL registration was not found. Rerun after restarting Windows.' }
 $actual = $entry.BasePath -replace '^\\\\\?\\', ''
 if ($actual.TrimEnd('\') -ne $InstallPath.TrimEnd('\')) {
     throw "WSL registered the distro at $actual rather than $InstallPath. Setup stopped before installing Docker."
+}
+if (Test-FeatureRestartPending) {
+    Write-Host 'WSL Windows features are not fully enabled. Restart Windows and rerun.' -ForegroundColor Yellow
+    return
 }
 Write-Host 'Checking WSL2...'
 & wsl.exe --set-version $Distro 2
