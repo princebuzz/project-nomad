@@ -47,6 +47,26 @@ jobs:
           if (-not $rejected) { throw 'Unknown version must be rejected' }
           Write-Host 'PASS: Existing WSL2 is skipped, WSL1 converted, unknown version rejected.'
           Write-Host 'PowerShell parser and all 8 decision tests passed. No OS features or disks were modified.'
+      - name: Execute embedded Bash payload from Windows PowerShell
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $PWD 'install/Install-NOMAD.ps1'
+          $tokens = $null
+          $errors = $null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+          $launcher = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-WslPayloadLauncher'}, $true)
+          if (-not $launcher) { throw 'Missing payload launcher' }
+          . ([scriptblock]::Create($launcher.Extent.Text))
+          $source = Get-Content -Raw $path
+          if ($source -notmatch '--exec bash -c \$command nomad-installer \$encoded') { throw 'WSL must bypass the default shell' }
+          $bash = 'C:\Program Files\Git\bin\bash.exe'
+          $command = Get-WslPayloadLauncher
+          $payload = 'value=hello; printf "%s\n" "$value"; exit 7'
+          $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload))
+          $output = & $bash -c $command nomad-installer $encoded
+          if ($LASTEXITCODE -ne 7 -or $output -ne 'hello') { throw "Payload execution failed: $output, exit=$LASTEXITCODE" }
+          Write-Host 'PASS: Windows PowerShell launches Bash with intact variables and exit code.'
       - name: Parse with PowerShell 7
         shell: pwsh
         run: |
