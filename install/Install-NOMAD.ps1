@@ -41,6 +41,14 @@ function Get-InstallOutcome {
     if (-not $Registered) { return 'NotRegistered' }
     return 'Ready'
 }
+function Test-WslConversionRequired {
+    param([int]$Version)
+    switch ($Version) {
+        1 { return $true }
+        2 { return $false }
+        default { throw "Unexpected WSL version $Version. Run wsl --list --verbose to diagnose." }
+    }
+}
 function Test-FeatureRestartPending {
     foreach ($feature in @('Microsoft-Windows-Subsystem-Linux','VirtualMachinePlatform')) {
         if ((Get-WindowsOptionalFeature -Online -FeatureName $feature).State -ne 'Enabled') { return $true }
@@ -48,7 +56,7 @@ function Test-FeatureRestartPending {
     return $false
 }
 
-Write-Host '=== Project NOMAD: Windows / M.2 SSD installer v1.3 ===' -ForegroundColor Cyan
+Write-Host '=== Project NOMAD: Windows / M.2 SSD installer v1.4 ===' -ForegroundColor Cyan
 
 # Use a dedicated distro so other Ubuntu installations remain untouched.
 $registered = Get-NomadDistro
@@ -189,8 +197,17 @@ if (Test-FeatureRestartPending) {
     return
 }
 Write-Host 'Checking WSL2...'
-& wsl.exe --set-version $Distro 2
-if ($LASTEXITCODE -ne 0) { throw 'Could not configure Ubuntu for WSL2.' }
+$version = [int]$entry.Version
+if (Test-WslConversionRequired -Version $version) {
+    Write-Host 'Converting NOMAD from WSL1 to WSL2...'
+    & wsl.exe --set-version $Distro 2
+    $conversionCode = $LASTEXITCODE
+    $entry = Get-NomadDistro
+    if (-not $entry -or [int]$entry.Version -ne 2) {
+        throw "Could not configure Ubuntu for WSL2 (exit $conversionCode). Run wsl --list --verbose and check the output."
+    }
+}
+Write-Host 'NOMAD is already using WSL2; no further conversion needed.' -ForegroundColor Green
 
 Write-Host 'Configuring systemd and shared mounts...'
 Invoke-WSLScript @'
