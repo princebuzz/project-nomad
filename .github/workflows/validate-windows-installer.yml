@@ -37,7 +37,16 @@ jobs:
             if ($actual -ne $case.Expected) { throw "Expected $($case.Expected), got $actual" }
             Write-Host "PASS: $($case.Expected) (exit=$($case.Code), registered=$($case.Registered), pending=$($case.Pending))"
           }
-          Write-Host 'PowerShell parser and all 5 decision tests passed. No OS features or disks were modified.'
+          $conversion = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-WslConversionRequired'}, $true)
+          if (-not $conversion) { throw 'Missing WSL conversion function' }
+          . ([scriptblock]::Create($conversion.Extent.Text))
+          if (Test-WslConversionRequired -Version 2) { throw 'Existing WSL2 must not be converted' }
+          if (-not (Test-WslConversionRequired -Version 1)) { throw 'WSL1 should be converted' }
+          $rejected = $false
+          try { Test-WslConversionRequired -Version 0 } catch { $rejected = $true }
+          if (-not $rejected) { throw 'Unknown version must be rejected' }
+          Write-Host 'PASS: Existing WSL2 is skipped, WSL1 converted, unknown version rejected.'
+          Write-Host 'PowerShell parser and all 8 decision tests passed. No OS features or disks were modified.'
       - name: Parse with PowerShell 7
         shell: pwsh
         run: |
